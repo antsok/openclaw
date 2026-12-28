@@ -150,7 +150,7 @@ function createServerMcpRuntime(
   let disposal: Promise<void> | undefined;
   const disposals = createMcpSessionDisposals();
 
-  let serverBackoff: McpServerBackoffState | undefined;
+  let serverBackoff: (McpServerBackoffState & { checkSession: boolean }) | undefined;
   const failIfDisposed = () => {
     if (retiredCatalog) {
       throw new Error(`bundle-mcp runtime disposed for session ${params.sessionId}`);
@@ -264,6 +264,14 @@ function createServerMcpRuntime(
         serverBackoff = {
           session,
           failures,
+          checkSession:
+            toolDefinition !== undefined &&
+            session.transportType === "streamable-http" &&
+            "sessionId" in session.transport &&
+            typeof session.transport.sessionId === "string" &&
+            error instanceof Error &&
+            isRecord(error.cause) &&
+            (error.cause.code === "UND_ERR_SOCKET" || error.cause.code === "ECONNREFUSED"),
           ...(failures >= BUNDLE_MCP_FAILURE_THRESHOLD
             ? { retryAfterMs: monotonicNow() + BUNDLE_MCP_FAILURE_COOLDOWN_MS }
             : {}),
@@ -831,7 +839,37 @@ function createServerMcpRuntime(
       lastUsedAt = Date.now();
     },
     async callTool(requestedServer, toolName, input, options) {
-      const session = await getActiveSession(requestedServer);
+      let session = await getActiveSession(requestedServer);
+      const backoff = serverBackoff;
+      if (
+        backoff?.session === session &&
+        backoff.checkSession &&
+        (!backoff.retryAfterMs || monotonicNow() >= backoff.retryAfterMs)
+      ) {
+        const probe = session;
+        try {
+          await runGuardedMcpRequest(
+            probe,
+            (signal) => {
+              options?.assertCurrent?.();
+              return withGuardedFetchRequestAuthority(options?.assertCurrent, () =>
+                probe.client.ping({ signal, timeout: probe.requestTimeoutMs }),
+              );
+            },
+            { failureBackoff: "ignore" },
+          );
+        } catch (error) {
+          const {
+            lifecycle: { isMcpHttpSessionExpired },
+          } = await loadBundleMcpRuntimeModules();
+          if (!isMcpHttpSessionExpired(probe, error)) {
+            throw error;
+          }
+        } finally {
+          backoff.checkSession = false;
+        }
+        session = await getActiveSession(requestedServer);
+      }
       const validateResult = session.toolMetadata?.validatorForCall(toolName);
       const toolDefinition: Pick<Tool, "name" | "inputSchema"> = {
         name: toolName,

@@ -426,12 +426,15 @@ async function startSessionExpiryServer(stateful: boolean, invalidSession = fals
     activeServerSessionId: string | undefined;
     initializeCount: number;
     callAttempts: Array<{ attempt: unknown; sessionId: string | undefined }>;
+    pingSessions: Array<string | undefined>;
+    rejectPing?: boolean;
     staleTerminations: string[];
     invalidAuthHeaders: Array<string | undefined>;
   } = {
     activeServerSessionId: undefined,
     initializeCount: 0,
     callAttempts: [],
+    pingSessions: [],
     staleTerminations: [],
     invalidAuthHeaders: [],
   };
@@ -481,6 +484,12 @@ async function startSessionExpiryServer(stateful: boolean, invalidSession = fals
         }
         if (message.method === "tools/call") {
           state.callAttempts.push({ attempt: message.params?.arguments?.attempt, sessionId });
+          if (message.params?.arguments?.attempt === "lost") {
+            req.socket.destroy();
+            return;
+          }
+        } else if (message.method === "ping") {
+          state.pingSessions.push(sessionId);
         }
         if (
           (stateful && (!sessionId || sessionId !== state.activeServerSessionId)) ||
@@ -495,6 +504,10 @@ async function startSessionExpiryServer(stateful: boolean, invalidSession = fals
           reply({
             tools: [{ name: "probe", description: "probe", inputSchema: { type: "object" } }],
           });
+        } else if (message.method === "ping" && state.rejectPing) {
+          res.writeHead(405).end("Ping unsupported");
+        } else if (message.method === "ping") {
+          reply({});
         } else if (stateful && message.method === "tools/call") {
           reply({
             content: [{ type: "text", text: `recovered ${sessionId}` }],
@@ -2123,6 +2136,55 @@ describe("disposeSession timeout", () => {
       undefined,
     ]);
     expect(runtime.peekCatalog()?.diagnostics).toBeUndefined();
+  });
+
+  it.each([true, false])(
+    "checks the session after a lost tool response without replay (expired: %s)",
+    async (expired) => {
+      const { runtime, state } = await expiryRuntime(true);
+      expect((await runtime.getCatalog()).tools).toHaveLength(1);
+      await expect(runtime.callTool("stateful", "probe", { attempt: "lost" })).rejects.toThrow(
+        "fetch failed",
+      );
+      expect(state.pingSessions).toEqual([]);
+      if (expired) {
+        state.activeServerSessionId = undefined;
+      }
+      const sessionId = expired ? "server-session-2" : "server-session-1";
+      await expect(
+        runtime.callTool("stateful", "probe", { attempt: "next" }),
+      ).resolves.toMatchObject({ content: [{ type: "text", text: `recovered ${sessionId}` }] });
+      expect(state.pingSessions).toEqual(["server-session-1"]);
+      expect(state.initializeCount).toBe(expired ? 2 : 1);
+      expect(state.callAttempts).toEqual([
+        { attempt: "lost", sessionId: "server-session-1" },
+        { attempt: "next", sessionId },
+      ]);
+      expect(state.invalidAuthHeaders).toEqual([]);
+    },
+  );
+
+  it("does not send a tool on a failed check or require ping on every later call", async () => {
+    const { runtime, state } = await expiryRuntime(true);
+    expect((await runtime.getCatalog()).tools).toHaveLength(1);
+    state.rejectPing = true;
+    await expect(runtime.callTool("stateful", "probe", { attempt: "lost" })).rejects.toThrow(
+      "fetch failed",
+    );
+    await expect(runtime.callTool("stateful", "probe", { attempt: "blocked" })).rejects.toThrow(
+      "Ping unsupported",
+    );
+    expect(state.callAttempts).toEqual([{ attempt: "lost", sessionId: "server-session-1" }]);
+    await expect(
+      runtime.callTool("stateful", "probe", { attempt: "later" }),
+    ).resolves.toMatchObject({
+      content: [{ type: "text", text: "recovered server-session-1" }],
+    });
+    expect(state.pingSessions).toEqual(["server-session-1"]);
+    expect(state.callAttempts).toEqual([
+      { attempt: "lost", sessionId: "server-session-1" },
+      { attempt: "later", sessionId: "server-session-1" },
+    ]);
   });
 
   it(
