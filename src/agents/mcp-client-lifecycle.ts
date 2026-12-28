@@ -1,4 +1,12 @@
-import { SdkHttpError, type Client, type Transport } from "@modelcontextprotocol/client";
+import {
+  ProtocolError,
+  ProtocolErrorCode,
+  SdkError,
+  SdkErrorCode,
+  SdkHttpError,
+  type Client,
+  type Transport,
+} from "@modelcontextprotocol/client";
 import { racePromiseWithAbortSignal } from "../infra/abort-signal.js";
 import { logWarn } from "../logger.js";
 import { settlesWithin } from "../shared/settle-within.js";
@@ -48,6 +56,28 @@ export function isMcpHttpSessionExpired(
           String(error.data.text),
         )))
   );
+}
+
+export function classifyMcpPingFailure(
+  session: Pick<LifecycleSession, "transport" | "transportType">,
+  error: unknown,
+): "expired" | "unsupported" | undefined {
+  if (
+    isMcpHttpSessionExpired(session, error) ||
+    (error instanceof SdkError &&
+      error.code === SdkErrorCode.ConnectionClosed &&
+      session.transport instanceof OpenClawStreamableHTTPClientTransport &&
+      session.transport.notificationSessionExpired)
+  ) {
+    return "expired";
+  }
+  if (
+    (error instanceof SdkHttpError && error.status === 405) ||
+    (error instanceof ProtocolError && error.code === ProtocolErrorCode.MethodNotFound)
+  ) {
+    return "unsupported";
+  }
+  return undefined;
 }
 
 export async function connectMcpClient(params: {

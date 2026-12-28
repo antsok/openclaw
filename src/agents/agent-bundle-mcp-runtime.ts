@@ -744,7 +744,7 @@ function createServerMcpRuntime(
       });
     return staleCatalog;
   };
-  const getActiveSession = async (requestedServer: string) => {
+  const getActiveSession = async (requestedServer: string, waitForRecovery = false) => {
     if (requestedServer !== serverName) {
       throw new Error(`bundle-mcp server "${requestedServer}" is not connected`);
     }
@@ -757,7 +757,7 @@ function createServerMcpRuntime(
         processStart = loadCatalog();
       }
       await racePromiseWithAbortSignal(processStart ?? getCatalog(), signal);
-      if (awaitSessionRecovery && catalogInFlight) {
+      if ((awaitSessionRecovery || waitForRecovery) && catalogInFlight) {
         await racePromiseWithAbortSignal(catalogInFlight, signal);
       }
       return requireConnectedSession();
@@ -847,6 +847,7 @@ function createServerMcpRuntime(
         (!backoff.retryAfterMs || monotonicNow() >= backoff.retryAfterMs)
       ) {
         const probe = session;
+        let expired = false;
         try {
           await runGuardedMcpRequest(
             probe,
@@ -860,15 +861,19 @@ function createServerMcpRuntime(
           );
         } catch (error) {
           const {
-            lifecycle: { isMcpHttpSessionExpired },
+            lifecycle: { classifyMcpPingFailure },
           } = await loadBundleMcpRuntimeModules();
-          if (!isMcpHttpSessionExpired(probe, error)) {
+          const failure = classifyMcpPingFailure(probe, error);
+          if (failure === "unsupported") {
+            backoff.checkSession = false;
+          }
+          if (failure !== "expired") {
             throw error;
           }
-        } finally {
-          backoff.checkSession = false;
+          expired = true;
         }
-        session = await getActiveSession(requestedServer);
+        backoff.checkSession = false;
+        session = await getActiveSession(requestedServer, expired);
       }
       const validateResult = session.toolMetadata?.validatorForCall(toolName);
       const toolDefinition: Pick<Tool, "name" | "inputSchema"> = {

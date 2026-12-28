@@ -511,7 +511,7 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
   private readonly cleanupFetch: FetchLike;
   private readonly requestInit?: RequestInit;
   private failedStartupSessionId?: string;
-  private pendingExpiredNotificationGet = false;
+  private notificationExpiry?: "pending" | "confirmed";
   private terminatedSessionId?: string;
 
   constructor(
@@ -585,7 +585,7 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
         void response.body?.cancel().catch(() => undefined);
       }
       if (init?.method === "GET" && response.status === 404 && this.sessionId !== undefined) {
-        this.pendingExpiredNotificationGet = true;
+        this.notificationExpiry = "pending";
       }
       return response;
     };
@@ -593,6 +593,10 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
       ...options,
       fetch: runtimeFetch,
     });
+  }
+
+  get notificationSessionExpired(): boolean {
+    return this.notificationExpiry === "confirmed";
   }
 
   get sessionId(): string | undefined {
@@ -610,9 +614,11 @@ export class OpenClawStreamableHTTPClientTransport extends OpenClawMcpHttpTransp
     }
     this.emitError(error);
     const sessionExpired =
-      this.pendingExpiredNotificationGet && error instanceof SdkHttpError && error.status === 404;
+      this.notificationExpiry === "pending" &&
+      error instanceof SdkHttpError &&
+      error.status === 404;
     if (sessionExpired) {
-      this.pendingExpiredNotificationGet = false;
+      this.notificationExpiry = "confirmed";
     }
     if (
       isMcpSseEventTooLargeError(error) ||
