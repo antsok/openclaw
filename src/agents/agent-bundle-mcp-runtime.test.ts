@@ -426,21 +426,22 @@ async function startSessionExpiryServer(
   invalidSession = false,
   notify?: Promise<void>,
 ) {
+  const listedSessions = new Set<string>();
   const state: {
     activeServerSessionId: string | undefined;
     initializeCount: number;
     callAttempts: Array<{ attempt: unknown; sessionId: string | undefined }>;
-    pingSessions: Array<string | undefined>;
-    rejectPing?: "http" | "rpc";
-    holdPing?: Promise<void>;
-    dropNextPing?: boolean;
+    sessionChecks: Array<string | undefined>;
+    notificationPending?: boolean;
+    holdCheck?: Promise<void>;
+    dropNextCheck?: boolean;
     staleTerminations: string[];
     invalidAuthHeaders: Array<string | undefined>;
   } = {
     activeServerSessionId: undefined,
     initializeCount: 0,
     callAttempts: [],
-    pingSessions: [],
+    sessionChecks: [],
     staleTerminations: [],
     invalidAuthHeaders: [],
   };
@@ -452,6 +453,7 @@ async function startSessionExpiryServer(
       state.invalidAuthHeaders.push(Array.isArray(auth) ? auth.join(",") : auth);
       res.writeHead(401).end();
     } else if (notify && req.method === "GET" && sessionId === "server-session-1") {
+      state.notificationPending = true;
       void notify.then(() => res.writeHead(404).end("Session not found"));
     } else if (stateful && req.method === "DELETE") {
       if (sessionId && sessionId !== state.activeServerSessionId) {
@@ -496,12 +498,16 @@ async function startSessionExpiryServer(
             req.socket.destroy();
             return;
           }
-        } else if (message.method === "ping") {
-          state.pingSessions.push(sessionId);
-          await state.holdPing;
-          if (state.dropNextPing) {
-            state.dropNextPing = false;
+        } else if (message.method === "tools/list" && sessionId && listedSessions.has(sessionId)) {
+          state.sessionChecks.push(sessionId);
+          await state.holdCheck;
+          if (state.dropNextCheck) {
+            state.dropNextCheck = false;
             req.socket.destroy();
+            return;
+          }
+          if (sessionId === state.activeServerSessionId) {
+            reply({ tools: [], nextCursor: "unused" });
             return;
           }
         }
@@ -515,19 +521,12 @@ async function startSessionExpiryServer(
         } else if (message.method === "notifications/initialized") {
           res.writeHead(202).end();
         } else if (message.method === "tools/list") {
+          if (sessionId) {
+            listedSessions.add(sessionId);
+          }
           reply({
             tools: [{ name: "probe", description: "probe", inputSchema: { type: "object" } }],
           });
-        } else if (message.method === "ping" && state.rejectPing === "rpc") {
-          respondJson(res, {
-            jsonrpc: "2.0",
-            id: message.id,
-            error: { code: -32601, message: "Ping unsupported" },
-          });
-        } else if (message.method === "ping" && state.rejectPing === "http") {
-          res.writeHead(405).end("Ping unsupported");
-        } else if (message.method === "ping") {
-          reply({});
         } else if (stateful && message.method === "tools/call") {
           reply({
             content: [{ type: "text", text: `recovered ${sessionId}` }],
@@ -2159,54 +2158,35 @@ describe("disposeSession timeout", () => {
   });
 
   it.each([true, false])(
-    "checks the session after a lost tool response without replay (expired: %s)",
+    "checks one tools page before the notification GET reports expiry (expired: %s)",
     async (expired) => {
-      const { runtime, state } = await expiryRuntime(true);
-      expect((await runtime.getCatalog()).tools).toHaveLength(1);
-      await expect(runtime.callTool("stateful", "probe", { attempt: "lost" })).rejects.toThrow(
-        "fetch failed",
-      );
-      expect(state.pingSessions).toEqual([]);
-      if (expired) {
-        state.activeServerSessionId = undefined;
+      const expire = createDeferred();
+      const { runtime, state } = await expiryRuntime(true, false, expire.promise);
+      try {
+        expect((await runtime.getCatalog()).tools).toHaveLength(1);
+        await vi.waitFor(() => expect(state.notificationPending).toBe(true));
+        await expect(runtime.callTool("stateful", "probe", { attempt: "lost" })).rejects.toThrow(
+          "fetch failed",
+        );
+        expect(state.sessionChecks).toEqual([]);
+        if (expired) {
+          state.activeServerSessionId = undefined;
+        }
+        const sessionId = expired ? "server-session-2" : "server-session-1";
+        await expect(
+          runtime.callTool("stateful", "probe", { attempt: "next" }),
+        ).resolves.toMatchObject({ content: [{ type: "text", text: `recovered ${sessionId}` }] });
+        expect(state.sessionChecks).toEqual(["server-session-1"]);
+        expect(runtime.peekCatalog()?.tools).toHaveLength(1);
+        expect(state.initializeCount).toBe(expired ? 2 : 1);
+        expect(state.callAttempts).toEqual([
+          { attempt: "lost", sessionId: "server-session-1" },
+          { attempt: "next", sessionId },
+        ]);
+        expect(state.invalidAuthHeaders).toEqual([]);
+      } finally {
+        expire.resolve();
       }
-      const sessionId = expired ? "server-session-2" : "server-session-1";
-      await expect(
-        runtime.callTool("stateful", "probe", { attempt: "next" }),
-      ).resolves.toMatchObject({ content: [{ type: "text", text: `recovered ${sessionId}` }] });
-      expect(state.pingSessions).toEqual(["server-session-1"]);
-      expect(state.initializeCount).toBe(expired ? 2 : 1);
-      expect(state.callAttempts).toEqual([
-        { attempt: "lost", sessionId: "server-session-1" },
-        { attempt: "next", sessionId },
-      ]);
-      expect(state.invalidAuthHeaders).toEqual([]);
-    },
-  );
-
-  it.each(["http", "rpc"] as const)(
-    "fails once when the server rejects ping via %s",
-    async (rejection) => {
-      const { runtime, state } = await expiryRuntime(true);
-      expect((await runtime.getCatalog()).tools).toHaveLength(1);
-      state.rejectPing = rejection;
-      await expect(runtime.callTool("stateful", "probe", { attempt: "lost" })).rejects.toThrow(
-        "fetch failed",
-      );
-      await expect(runtime.callTool("stateful", "probe", { attempt: "blocked" })).rejects.toThrow(
-        "Ping unsupported",
-      );
-      expect(state.callAttempts).toEqual([{ attempt: "lost", sessionId: "server-session-1" }]);
-      await expect(
-        runtime.callTool("stateful", "probe", { attempt: "later" }),
-      ).resolves.toMatchObject({
-        content: [{ type: "text", text: "recovered server-session-1" }],
-      });
-      expect(state.pingSessions).toEqual(["server-session-1"]);
-      expect(state.callAttempts).toEqual([
-        { attempt: "lost", sessionId: "server-session-1" },
-        { attempt: "later", sessionId: "server-session-1" },
-      ]);
     },
   );
 
@@ -2227,13 +2207,13 @@ describe("disposeSession timeout", () => {
           "fetch failed",
         );
         state.activeServerSessionId = undefined;
-        state.holdPing = hold.promise;
-        state.dropNextPing = fault === "socket";
+        state.holdCheck = hold.promise;
+        state.dropNextCheck = fault === "socket";
         const controller = new AbortController();
         const pending = runWithSessionMcpRequestSignal(controller.signal, () =>
           runtime.callTool("stateful", "probe", { attempt: "pending" }),
         );
-        await vi.waitFor(() => expect(state.pingSessions).toEqual(["server-session-1"]));
+        await vi.waitFor(() => expect(state.sessionChecks).toEqual(["server-session-1"]));
         expect(state.callAttempts).toHaveLength(1);
         if (notification) {
           expire.resolve();
@@ -2241,7 +2221,7 @@ describe("disposeSession timeout", () => {
             content: [{ type: "text", text: "recovered server-session-2" }],
           });
         } else if (fault === "cancel") {
-          const reason = new Error("cancel during ping");
+          const reason = new Error("cancel during check");
           controller.abort(reason);
           await expect(pending).rejects.toBe(reason);
         } else {
@@ -2254,7 +2234,7 @@ describe("disposeSession timeout", () => {
         ).resolves.toMatchObject({
           content: [{ type: "text", text: "recovered server-session-2" }],
         });
-        expect(state.pingSessions).toHaveLength(notification ? 1 : 2);
+        expect(state.sessionChecks).toHaveLength(notification ? 1 : 2);
         expect(state.initializeCount).toBe(2);
         expect(state.callAttempts).toEqual([
           { attempt: "lost", sessionId: "server-session-1" },

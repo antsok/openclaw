@@ -1,6 +1,4 @@
 import {
-  ProtocolError,
-  ProtocolErrorCode,
   SdkError,
   SdkErrorCode,
   SdkHttpError,
@@ -58,26 +56,17 @@ export function isMcpHttpSessionExpired(
   );
 }
 
-export function classifyMcpPingFailure(
+export function isMcpSessionCheckExpired(
   session: Pick<LifecycleSession, "transport" | "transportType">,
   error: unknown,
-): "expired" | "unsupported" | undefined {
-  if (
+): boolean {
+  return (
     isMcpHttpSessionExpired(session, error) ||
     (error instanceof SdkError &&
       error.code === SdkErrorCode.ConnectionClosed &&
       session.transport instanceof OpenClawStreamableHTTPClientTransport &&
       session.transport.notificationSessionExpired)
-  ) {
-    return "expired";
-  }
-  if (
-    (error instanceof SdkHttpError && error.status === 405) ||
-    (error instanceof ProtocolError && error.code === ProtocolErrorCode.MethodNotFound)
-  ) {
-    return "unsupported";
-  }
-  return undefined;
+  );
 }
 
 export async function connectMcpClient(params: {

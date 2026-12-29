@@ -854,20 +854,22 @@ function createServerMcpRuntime(
             (signal) => {
               options?.assertCurrent?.();
               return withGuardedFetchRequestAuthority(options?.assertCurrent, () =>
-                probe.client.ping({ signal, timeout: probe.requestTimeoutMs }),
+                runCatalogRequest(() =>
+                  probe.client.request(
+                    { method: "tools/list", params: {} },
+                    mcpListToolsResultSchema,
+                    { signal, timeout: probe.requestTimeoutMs },
+                  ),
+                ),
               );
             },
             { failureBackoff: "ignore" },
           );
         } catch (error) {
           const {
-            lifecycle: { classifyMcpPingFailure },
+            lifecycle: { isMcpSessionCheckExpired },
           } = await loadBundleMcpRuntimeModules();
-          const failure = classifyMcpPingFailure(probe, error);
-          if (failure === "unsupported") {
-            backoff.checkSession = false;
-          }
-          if (failure !== "expired") {
+          if (!isMcpSessionCheckExpired(probe, error)) {
             throw error;
           }
           expired = true;
