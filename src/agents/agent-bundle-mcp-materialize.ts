@@ -54,6 +54,7 @@ import {
 import { prepareMcpAppFormUpload } from "./mcp-form-resource-upload.js";
 import { captureMcpFormRequester } from "./mcp-form-tool-approval.js";
 import { isAppOnlyMcpTool } from "./mcp-metadata.js";
+import { withMcpToolDelivery } from "./mcp-tool-delivery.js";
 import { createMcpToolFilter, mcpCatalogToolFilterScope } from "./mcp-tool-filter.js";
 import {
   buildMcpAppCanvasPayload,
@@ -552,7 +553,7 @@ export async function materializeBundleMcpToolsForRun(params: {
               ]
             : [];
           const result = await withRunElicitation(serverName, signal, appRequester, () =>
-            runtime.callTool(serverName, toolName, input, ...followed),
+            withMcpToolDelivery(() => runtime.callTool(serverName, toolName, input, ...followed)),
           );
           const agentResult = projectMcpCallToolResult(result, {
             mcpServer: serverName,

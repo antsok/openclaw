@@ -429,6 +429,7 @@ async function startSessionExpiryServer(
   stateful: boolean,
   invalidSession = false,
   notify?: Promise<void>,
+  freshConnections = false,
 ) {
   const listedSessions = new Set<string>();
   const state: {
@@ -450,6 +451,9 @@ async function startSessionExpiryServer(
     invalidAuthHeaders: [],
   };
   const server = await startMcpHttpFixture(async (req, res) => {
+    if (freshConnections) {
+      res.setHeader("Connection", "close");
+    }
     const auth = req.headers["x-mcp-recovery"];
     const rawSession = req.headers["mcp-session-id"];
     const sessionId = typeof rawSession === "string" ? rawSession : undefined;
@@ -548,8 +552,13 @@ async function startSessionExpiryServer(
   };
 }
 
-async function expiryRuntime(stateful: boolean, invalidSession = false, notify?: Promise<void>) {
-  const server = await startSessionExpiryServer(stateful, invalidSession, notify);
+async function expiryRuntime(
+  stateful: boolean,
+  invalidSession = false,
+  notify?: Promise<void>,
+  freshConnections = false,
+) {
+  const server = await startSessionExpiryServer(stateful, invalidSession, notify, freshConnections);
   const name = stateful ? "stateful" : "stateless";
   const pending = getSessionRuntime(
     sessionParams(
@@ -559,14 +568,16 @@ async function expiryRuntime(stateful: boolean, invalidSession = false, notify?:
       }),
     ),
   );
+  let closing: Promise<void> | undefined;
+  const stop = () => (closing ??= server.close());
   cleanupTasks.push(async () => {
     try {
       await (await pending).dispose();
     } finally {
-      await server.close();
+      await stop();
     }
   });
-  return { runtime: await pending, state: server.state };
+  return { runtime: await pending, state: server.state, stop };
 }
 
 describe("session MCP runtime", () => {
@@ -2142,6 +2153,58 @@ describe("disposeSession timeout", () => {
       reason: "test cleanup",
     });
   });
+
+  it.each([
+    ["refused", "not_sent", 0],
+    ["lost", "unknown", 1],
+  ] as const)(
+    "reports delivery for a %s MCP dispatch without replay",
+    async (attempt, delivery, count) => {
+      const { runtime, state, stop } = await expiryRuntime(
+        true,
+        false,
+        undefined,
+        attempt === "refused",
+      );
+      const { toToolDefinitions } = await import("./agent-tool-definition-adapter.js");
+      const {
+        applyToolSearchCatalog,
+        createToolSearchCatalogRef,
+        createToolSearchTools,
+        TOOL_CALL_RAW_TOOL_NAME,
+      } = await import("./tool-search.js");
+      const { tools } = await materializeTools({ runtime });
+      const target = expectDefined(
+        tools.find((tool) => tool.name === "stateful__probe"),
+        "MCP probe",
+      );
+      const config = { tools: { toolSearch: { enabled: true, mode: "tools" as const } } };
+      const catalogRef = createToolSearchCatalogRef();
+      const controls = createToolSearchTools({ config, catalogRef });
+      applyToolSearchCatalog({ tools: [...controls, target], config, catalogRef });
+      const dispatch = expectDefined(
+        toToolDefinitions(controls).find((tool) => tool.name === TOOL_CALL_RAW_TOOL_NAME),
+        "dispatch_action",
+      );
+      if (attempt === "refused") {
+        await stop();
+      }
+      const result = await dispatch.execute(
+        "delivery-probe",
+        { id: target.name, args: { attempt } },
+        undefined,
+        undefined,
+        {} as Parameters<typeof dispatch.execute>[4],
+      );
+      expect(state.callAttempts).toHaveLength(count);
+      expect(JSON.parse(readMcpText(result, "dispatch failure"))).toMatchObject({
+        status: "error",
+        tool: "dispatch_action",
+        error: expect.stringContaining("EXTERNAL_UNTRUSTED_CONTENT"),
+        delivery,
+      });
+    },
+  );
 
   it("does not recycle stateless HTTP 404 failures", { timeout: 15_000 }, async () => {
     const { runtime, state } = await expiryRuntime(false);

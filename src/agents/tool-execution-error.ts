@@ -6,6 +6,7 @@ import {
   truncateSanitizedExternalContent,
   wrapExternalContent,
 } from "../security/external-content.js";
+import { copyMcpToolDelivery } from "./mcp-tool-delivery.js";
 import { isTrustedToolInputError } from "./tool-input-error.js";
 import { readToolErrorField } from "./tool-result-error.js";
 
@@ -99,6 +100,7 @@ export function protectNetworkToolExecutionError(
     NETWORK_TOOL_ERROR_MAX_CHARS,
   );
   const protectedError = new Error(wrapExternalContent(message, { source: "api" }));
+  copyMcpToolDelivery(error, protectedError);
   Object.defineProperty(protectedError, "cause", { value: undefined });
   try {
     if (error instanceof Error) {

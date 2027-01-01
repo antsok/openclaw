@@ -13,6 +13,7 @@ import { registerDiagnosticTracePropagationBridge } from "../infra/diagnostic-tr
 import { buildMcpHttpFetch, buildMcpOAuthHttpFetch } from "./mcp-http-fetch.js";
 import { withMcpOAuthBearer } from "./mcp-oauth-fetch.js";
 import { operatorMcpOAuthIdentity } from "./mcp-oauth-identity.js";
+import { readMcpToolDelivery, withMcpToolDelivery } from "./mcp-tool-delivery.js";
 import * as pool from "./provider-transport-dispatcher-pool.js";
 
 const testGlobal = globalThis as Record<string, unknown>;
@@ -110,6 +111,36 @@ describe("MCP HTTP fetch helpers", () => {
     await pool.closeProviderTransportDispatcherPool();
     vi.unstubAllEnvs();
     delete testGlobal[TEST_UNDICI_RUNTIME_DEPS_KEY];
+  });
+
+  it("keeps a refused redirect uncertain after the original POST", async () => {
+    const url = "https://mcp.example.com/mcp";
+    const fetch = buildMcpHttpFetch({ resourceUrl: url });
+    const posts: string[] = [];
+    useFetch(async (input) => {
+      posts.push(String(input));
+      if (String(input) === url) {
+        return new Response(null, { status: 307, headers: { location: "/next" } });
+      }
+      const cause = Object.assign(new Error("refused"), {
+        code: "ECONNREFUSED",
+        syscall: "connect",
+      });
+      throw new TypeError("fetch failed", { cause });
+    });
+    const send = (target: string) =>
+      withMcpToolDelivery(() =>
+        captureRejection(
+          fetch(target, { method: "POST", body: JSON.stringify({ method: "tools/call" }) }),
+        ),
+      );
+    const next = new URL("/next", url).href;
+    expect(readMcpToolDelivery(await send(url))).toBe("unknown");
+    expect(readMcpToolDelivery(await send(next))).toBe("not_sent");
+    expect(posts).toEqual([url, next, next]);
+    expect(
+      readMcpToolDelivery(Object.assign(new Error("refused"), { delivery: "not_sent" })),
+    ).toBeUndefined();
   });
 
   it("reuses HTTP connections across MCP clients without sharing credentials or authority", async () => {

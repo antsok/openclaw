@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import type { FetchLike } from "@modelcontextprotocol/client";
+import { isProvenDeliveryNotSentError } from "../infra/delivery-recovery.shared.js";
 import { captureMcpTrace } from "../infra/diagnostic-trace-propagation.js";
 import { fetchWithSsrFGuard } from "../infra/net/fetch-guard.js";
 import { wrapGuardedBodyStream } from "../infra/net/guarded-body-stream.js";
@@ -10,6 +11,7 @@ import {
 import { globalUndiciStreamTimeoutMs } from "../infra/net/undici-dispatcher-options.js";
 import { loadUndiciRuntimeDeps } from "../infra/net/undici-runtime.js";
 import { beginMcpHttpRequest } from "./mcp-http-request-progress.js";
+import { beginMcpToolPost } from "./mcp-tool-delivery.js";
 import type { ResolvedHttpMcpTransportConfig } from "./mcp-transport-config.js";
 import { fetchWithProviderHttpGuard } from "./provider-transport-dispatcher-pool.js";
 
@@ -104,7 +106,26 @@ function buildMcpHttpFetchWithRedirectPolicy(
         ? withMcpTrace(url, init, scopedOrigin, params.propagateTraceState === true)
         : init;
     const { fetch } = loadUndiciRuntimeDeps();
-    return (await fetch(url, requestInit as Parameters<typeof fetch>[1])) as unknown as Response;
+    const record = requestInit?.method === "POST" ? beginMcpToolPost() : undefined;
+    try {
+      return (await fetch(url, requestInit as Parameters<typeof fetch>[1])) as unknown as Response;
+    } catch (error) {
+      if (
+        record &&
+        error instanceof Error &&
+        !requestInit?.signal?.aborted &&
+        isToolPost(requestInit?.body)
+      ) {
+        const refused =
+          error.cause instanceof Error &&
+          "code" in error.cause &&
+          error.cause.code === "ECONNREFUSED" &&
+          "syscall" in error.cause &&
+          error.cause.syscall === "connect";
+        record(error, refused && isProvenDeliveryNotSentError(error) ? "not_sent" : "unknown");
+      }
+      throw error;
+    }
   }
 
   let customConnect: Record<string, unknown> | undefined;
@@ -178,6 +199,20 @@ function buildMcpHttpFetchWithRedirectPolicy(
       },
     );
   };
+}
+
+function isToolPost(body: RequestInit["body"]) {
+  try {
+    const request: unknown = typeof body === "string" ? JSON.parse(body) : undefined;
+    return (
+      request !== null &&
+      typeof request === "object" &&
+      "method" in request &&
+      request.method === "tools/call"
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function buildMcpHttpFetch(

@@ -38,6 +38,7 @@ import {
   normalizeCodeModeExecBeforeHookParams,
 } from "./code-mode-control-tools.js";
 import type { ClientToolDefinition } from "./command/shared-types.js";
+import { readMcpToolDelivery } from "./mcp-tool-delivery.js";
 import { readNodePermissionError } from "./node-permission-error.js";
 import { projectAgentToolDefinition } from "./prepared-tool-definition.js";
 import type { AgentTool as AnyAgentTool, AgentToolResult } from "./runtime/index.js";
@@ -75,12 +76,14 @@ function buildToolExecutionErrorResult(params: {
   cause?: unknown;
 }): AgentToolResult<unknown> {
   const permissionMissing = readNodePermissionError(params.cause);
+  const delivery = readMcpToolDelivery(params.cause);
   const execDenied =
     isExecLikeToolName(params.toolName) && extractErrorCode(params.cause) === "SYSTEM_RUN_DENIED";
   return jsonResult({
     status: "error",
     tool: params.toolName,
     error: readOperatorRefusalToolText(params.cause, params.toolName) ?? params.message,
+    ...(delivery ? { delivery } : {}),
     ...(execDenied ? { code: "SYSTEM_RUN_DENIED" } : {}),
     ...(execDenied && isRecord(params.cause) && params.cause.timedOut === true
       ? { timedOut: true }
